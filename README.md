@@ -2,7 +2,7 @@
 
 할 일 하나를 적으면 **설계 → Codex 반박 → 구현 → Codex 검토 → PR → CI 확인**까지 이어서 진행하는 Claude Code 플러그인입니다. 코드는 Claude 만 고치고, Codex 는 읽기 전용으로 검토만 합니다. 사람은 push 하기 전에 보고를 읽고 한 번 정합니다.
 
-> 0.2.0 초안입니다. 바뀐 것은 [CHANGELOG.md](CHANGELOG.md) 에 있습니다.
+> 0.2.1 초안입니다. 바뀐 것은 [CHANGELOG.md](CHANGELOG.md) 에 있습니다.
 
 ## 설치
 
