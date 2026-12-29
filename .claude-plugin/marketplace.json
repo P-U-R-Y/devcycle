@@ -1,0 +1,12 @@
+{
+  "name": "p-u-r-y",
+  "description": "Claude Code 로 만들고 Codex 로 검토하는 개발 순서",
+  "owner": { "name": "P-U-R-Y" },
+  "plugins": [
+    {
+      "name": "devcycle",
+      "source": "./plugins/devcycle",
+      "description": "설계 → Codex 반박 → 구현 → Codex 검토 → PR → CI 확인까지 한 번에"
+    }
+  ]
+}
