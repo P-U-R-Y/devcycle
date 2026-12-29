@@ -1,6 +1,6 @@
 {
   "name": "devcycle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "설계 → Codex 반박 → 구현 → Codex 검토 → PR → CI 확인까지 한 번에",
   "author": { "name": "P-U-R-Y" },
   "repository": "https://github.com/P-U-R-Y/devcycle",

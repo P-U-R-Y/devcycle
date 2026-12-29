@@ -19,3 +19,19 @@ jobs:
         with:
           node-version: 22
       - run: node --test test/devcycle.test.mjs
+
+  # 진짜 Claude Code 로 push 확인을 시험한다. AI 는 부르지 않고 키도 쓰지 않는다
+  real-claude:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - run: npm install -g @anthropic-ai/claude-code@2.1.357
+      - run: node test/real-claude.mjs
