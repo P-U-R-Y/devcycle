@@ -227,7 +227,9 @@ function codexExec(c, input, out) {
   work();
   fs.rmSync(out, { force: true });
   const list = codex(['features', 'list']);
-  const has = new Map(lines(list.out).map((l) => { const w = l.trim().split(/\s+/); return [w[0], w.at(-1) === 'true']; }));
+  // 켜짐 여부는 보지 않는다. 목록은 사용자 설정을 따르지만 아래 exec 는 그 설정을 무시하므로, 꺼짐으로 나와도 켜져 있을 수 있다.
+  // removed 는 꺼도 효과가 없다
+  const has = new Set(lines(list.out).map((l) => l.trim().split(/\s+/)).filter((w) => w.length >= 3 && !w.includes('removed')).map((w) => w[0]));
   if (!MUST_OFF.every((f) => has.has(f))) throw new Stop('이 Codex 에서는 명령 실행을 끌 수 없어 코드를 보내지 않았습니다. npm install -g @openai/codex 로 올려 보세요', 3);
   const d = codexDefaults();
   const model = c.review.model || d.model, effort = c.review.effort || d.effort || 'high';
@@ -235,7 +237,7 @@ function codexExec(c, input, out) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'devcycle-review-'));
   try {
     const r = codex(['exec', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--config', 'approval_policy=never',
-      '--web-search', 'disabled', ...OFF.filter((f) => has.get(f) || MUST_OFF.includes(f)).flatMap((f) => ['--disable', f]),
+      '--web-search', 'disabled', ...OFF.filter((f) => has.has(f)).flatMap((f) => ['--disable', f]),
       ...(model ? ['--model', model] : []), '--effort', effort, '-o', 'review.md', '-'], { input, cwd, timeout: CODEX_LIMIT });
     if (r.err) fs.appendFileSync(LOG, r.err + '\n');
     const text = read(path.join(cwd, 'review.md')).trim();

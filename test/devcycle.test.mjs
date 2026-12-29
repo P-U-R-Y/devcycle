@@ -282,14 +282,15 @@ test('보안: Codex 는 명령 실행 도구 없이, 프로젝트 밖의 빈 폴
   assert.equal(p.run(['review', 'code'], { REPLY: '지적: 0건' }).status, 0);
   const [{ a, cwd }] = p.seen(), all = a.join(' ');
   for (const f of ['--disable shell_tool', '--disable unified_exec', '--disable apps', '--ignore-user-config', '--web-search disabled', '--sandbox read-only', '--model gpt-6-luna', '--effort high']) assert.ok(all.includes(f), f + ' 없음: ' + all);
-  assert.ok(!all.includes('view_image'));   // 꺼져 있는 것은 다시 끄지 않는다
+  assert.ok(all.includes('--disable view_image'), '목록에 꺼짐으로 나와도 끈다: 목록은 사용자 설정을 따르지만 exec 는 그 설정을 무시한다');
+  assert.ok(!all.includes('memories'));   // 그 버전에 없는 이름은 붙이지 않는다
   assert.ok(!cwd.startsWith(p.dir), cwd);
   assert.ok(!fs.existsSync(cwd));
 });
 
 test('보안: 명령 실행을 끌 수 없는 Codex 면 보내지 않고 멈춘다', (t) => {
   const p = project(t); p.put('a.txt', '바꿈\n');
-  assert.equal(p.run(['review', 'code'], { REPLY: '지적: 0건', FEATURES: 'other  stable  true' }).status, 3);
+  for (const f of ['other  stable  true', 'shell_tool  stable  true\\nunified_exec  removed  true', 'shell_tool  stable  true']) assert.equal(p.run(['review', 'code'], { REPLY: '지적: 0건', FEATURES: f.replaceAll('\\n', '\n') }).status, 3, f);
   assert.equal(p.seen().length, 0);
 });
 
