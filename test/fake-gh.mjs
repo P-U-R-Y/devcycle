@@ -15,6 +15,7 @@ cp.spawnSync = (cmd, args, opts) => {
   else if (args[0] === 'api') stdout = (s.names ?? []).join('\n');
   else if (k === 'pr view' && s.later && s.calls.some((c) => c.startsWith('pr checks'))) stdout = JSON.stringify({ headRefOid: s.head, baseRefName: 'main', state: 'OPEN', url: 'x', ...s.later });
   else if (k === 'pr view') stdout = JSON.stringify({ headRefOid: s.head, baseRefName: s.base ?? 'main', state: s.state ?? 'OPEN', url: 'https://example.invalid/pr/7' });
+  else if (k === 'pr create') { s.body = fs.readFileSync(args[args.indexOf('--body-file') + 1], 'utf8'); stdout = 'https://example.invalid/pr/7'; }
   else if (k === 'pr diff') stdout = s.files.join('\n');
   else if (k === 'pr checks') {
     const now = s.rounds.length > 1 ? s.rounds.shift() : s.rounds[0];

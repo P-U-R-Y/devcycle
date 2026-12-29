@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // devcycle: 매번 똑같아야 하는 일(점검, Codex 호출, CI 확인, 합치기)을 맡는다. 설치할 패키지는 없다.
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,8 +24,12 @@ const MASKS = [
 ];
 // 되돌리기 어려운 명령. git -C 폴더 push 처럼 사이에 옵션이 끼거나 따옴표가 붙어도 찾는다
 const ARG = `(?:"[^"]*"|'[^']*'|[^\\s"';|&])+`;
+const gitDoes = (sub) => new RegExp(`\\bgit(?:\\.exe)?["']?(?:\\s+(?:-[cC]|--git-dir|--work-tree|--namespace)\\s+${ARG}|\\s+--?[\\w-]+(?:=${ARG})?)*\\s+["']?(?:${sub})\\b([^|;&\\n]*)`);
+const PUSH = gitDoes('push|send-pack');
+const TAG = gitDoes('tag');
 const ASK = [
-  new RegExp(`\\bgit(?:\\.exe)?["']?(?:\\s+(?:-[cC]|--git-dir|--work-tree|--namespace)\\s+${ARG}|\\s+--?[\\w-]+(?:=${ARG})?)*\\s+["']?(?:push|tag|send-pack)\\b`),
+  PUSH,
+  TAG,
   /\bgh(?:\.exe)?["']?\s+(?:-\S+\s+(?:\S+\s+)?)?(?:pr\s+merge|(?:repo|release|secret|variable|ruleset|workflow)\s+(?:create|delete|edit|set|run|disable))\b/,
   /\bgh(?:\.exe)?["']?\s+api\b[^|;&\n]*\s(?:(?:-X|--method)[\s=]*["']?(?:PUT|POST|PATCH|DELETE)|-[fF]\b|--(?:raw-)?field\b|--input\b)/i,
 ];
@@ -94,15 +99,25 @@ function work() {
   const ig = path.join(WORK, '.gitignore');
   if (!fs.existsSync(ig)) fs.writeFileSync(ig, '*\n');
 }
+/** 옆 창에 보이는 한 줄. 바로 앞과 같은 말은 다시 적지 않는다 */
 function note(text) {
   work();
+  text = text.replace(/\s*[\r\n]+\s*/g, ' ');
+  if (lines(read(LOG)).at(-1)?.replace(/^\[\d\d:\d\d\] /, '') === text) return;
   const t = new Date();
   fs.appendFileSync(LOG, `[${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}] ${text}\n`);
 }
+const branch = () => sh('git', ['branch', '--show-current']).out;
 function record(kind, data) {
   work();
-  fs.appendFileSync(RUNS, JSON.stringify({ at: new Date().toISOString(), branch: sh('git', ['branch', '--show-current']).out, kind, ...data }) + '\n');
+  fs.appendFileSync(RUNS, JSON.stringify({ at: new Date().toISOString(), branch: branch(), kind, ...data }) + '\n');
 }
+/** 지금 브랜치의 기록. 쓰다 만 줄은 건너뛴다 */
+function records() {
+  const b = branch();
+  return lines(read(RUNS)).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } }).filter((x) => x.branch === b);
+}
+const last = (list, f) => list.findLastIndex(f);
 
 function baseBranch() {
   return sh('git', ['symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD']).out.replace(/^origin\//, '') || 'main';
@@ -135,13 +150,32 @@ function init() {
 }
 
 /* ---------- hook ---------- */
-// devcycle 로 작업 중인 프로젝트에서만 push·태그·합치기 전에 사람에게 묻는다. auto 모드여도 묻는다
+// devcycle 로 작업 중인 프로젝트에서만 push·태그·합치기 전에 사람에게 묻는다. auto 모드여도 묻는다.
+// 물은 것과 허용돼 끝난 것을 모두 남긴다. 확인을 거쳤다는 기록이 없으면 finish 가 합치지 않는다
 function hook() {
   const e = JSON.parse(fs.readFileSync(0, 'utf8'));
   const command = String(e.tool_input?.command ?? '').replace(/[\\`]\r?\n/g, ' ');
   if (command.length < 50_000 && !ASK.some((x) => x.test(command))) return;   // 지나치게 긴 것은 살피지 않고 묻는다
-  if (!upTo(e.cwd, path.join(WORK, 'plan.md'))) return;
+  top = upTo(e.cwd, path.join(WORK, 'plan.md'));
+  if (!top) return;
+  process.chdir(top);
+  // 시험 삼아 하는 push 나 태그는 브랜치를 올린 것으로 치지 않는다
+  const to = command.length < 50_000 ? command.match(PUSH)?.[1] : undefined;
+  const push = to !== undefined && !/\s(?:--dry-run|-n|--tags|--delete|-d)\b/.test(to) && !TAG.test(command);
+  // 기록하지 못했다고 묻는 것까지 못 하면 안 된다
+  const quietly = (f) => { try { f(); } catch { /* 기록이 없으면 finish 가 합치지 않는다 */ } };
+  if (e.hook_event_name === 'PostToolUse') {
+    const all = lines(read(RUNS)).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+    const asked = all.findLast((x) => x.id === e.tool_use_id && x.kind === 'ask');
+    if (!asked) return;
+    const waited = Math.round((Date.now() - Date.parse(asked.at)) / 1000);
+    quietly(() => record('allowed', { id: e.tool_use_id, push, waited }));
+    if (push) quietly(() => note(`5/6 올리기 - 올림 (확인까지 ${waited < 90 ? `${waited}초` : `${Math.round(waited / 60)}분`})`));
+    return;
+  }
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', permissionDecisionReason: 'devcycle: 보고를 읽고 정하세요. 허용하면 PR 과 CI 확인까지 이어집니다.' } }));
+  quietly(() => record('ask', { id: e.tool_use_id, push }));
+  if (push) quietly(() => note('5/6 올리기 - push 확인을 기다리는 중'));
 }
 
 /* ---------- check ---------- */
@@ -170,10 +204,12 @@ function check(deep) {
   try { c = config(); row(true, fs.existsSync(CONFIG) ? CONFIG : '설정 (파일 없이 기본값: PR 에서 멈춤)'); } catch (e) { row(false, CONFIG, e.message); }
   row(fs.existsSync('AGENTS.md') || 'warn', 'AGENTS.md', '확인 명령과 검토 규칙을 적어 두면 검토가 정확해집니다');
   if (c?.merge) row(c.checks.length > 0, '자동 합치기에 필요한 검사 이름', `${CONFIG} 의 checks 를 채우세요`);
+  const asks = lines(read(RUNS)).filter((l) => l.includes('"kind":"ask"')).length;
+  row(asks > 0 || 'warn', `push 확인 창 (작동 ${asks}번)`, '아직 작동한 기록이 없습니다. 처음 push 할 때 확인 창이 뜨는지 보세요');
   if (deep && c && cx.ok) {
     let r;
     try { r = codexExec(c, '한 단어로만 답한다: 준비됨', path.join(WORK, 'check.md')); } catch (e) { r = { err: `error: ${e.message}` }; }
-    row(!!(r.ok && r.text), `Codex 응답 (${r.model || '기본 모델'})`, (lines(r.err).filter((l) => /error|not supported|limit/i.test(l)).pop() ?? '응답이 비었습니다').slice(0, 300));
+    row(!!(r.ok && r.text), `Codex 응답 (${r.model || '모델 모름'}, ${r.effort ?? ''})`, (lines(r.err).filter((l) => /error|not supported|limit/i.test(l)).pop() ?? '응답이 비었습니다').slice(0, 300));
   }
   for (const [ok, name, fix] of rows) console.log(`${ok === true ? '✓' : ok === 'warn' ? '!' : '✗'} ${name}${ok === true ? '' : ` → ${fix}`}`);
   if (rows.some(([ok]) => ok === false)) throw new Stop('준비되지 않은 것이 있습니다', 2);
@@ -194,17 +230,19 @@ function codexExec(c, input, out) {
   const has = new Map(lines(list.out).map((l) => { const w = l.trim().split(/\s+/); return [w[0], w.at(-1) === 'true']; }));
   if (!MUST_OFF.every((f) => has.has(f))) throw new Stop('이 Codex 에서는 명령 실행을 끌 수 없어 코드를 보내지 않았습니다. npm install -g @openai/codex 로 올려 보세요', 3);
   const d = codexDefaults();
-  const model = c.review.model || d.model, effort = c.review.effort || d.effort;
+  const model = c.review.model || d.model, effort = c.review.effort || d.effort || 'high';
   // 프로젝트 밖의 빈 폴더에서 돌린다
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'devcycle-review-'));
   try {
     const r = codex(['exec', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--config', 'approval_policy=never',
       '--web-search', 'disabled', ...OFF.filter((f) => has.get(f) || MUST_OFF.includes(f)).flatMap((f) => ['--disable', f]),
-      ...(model ? ['--model', model] : []), ...(effort ? ['--effort', effort] : []), '-o', 'review.md', '-'], { input, cwd, timeout: CODEX_LIMIT });
+      ...(model ? ['--model', model] : []), '--effort', effort, '-o', 'review.md', '-'], { input, cwd, timeout: CODEX_LIMIT });
     if (r.err) fs.appendFileSync(LOG, r.err + '\n');
     const text = read(path.join(cwd, 'review.md')).trim();
     if (text) fs.writeFileSync(out, text + '\n');
-    return { ok: r.ok, err: r.err, text, model };
+    // 실제로 쓴 모델은 Codex 가 첫머리에 알려 준다
+    const used = (k) => r.err.match(new RegExp(`^${k}:[ \\t]*(\\S+)`, 'm'))?.[1] ?? '';
+    return { ok: r.ok, err: r.err, text, model: used('model') || model, effort: used('reasoning effort') || effort };
   } finally { fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }); }
 }
 /** 비밀값처럼 보이는 것을 가린다. 이름과 모양으로만 찾으므로 모두 찾지는 못한다 */
@@ -234,7 +272,8 @@ function branchDiff(base) {
     const fresh = names(git('ls-files', '-z', '--others', '--exclude-standard')).filter((f) => !SECRET.test(f));
     for (let i = 0; i < fresh.length; i += 100) on('add', '-N', '--', ...fresh.slice(i, i + 100).map((f) => `:(literal)${f}`));
     const secret = names(on(...DIFF, '--name-only', '-z', from)).filter((f) => SECRET.test(f));
-    return { secret, text: on(...DIFF, from, '--', '.', ...secret.map((f) => `:(exclude,top,literal)${f}`)) };
+    const text = on(...DIFF, from, '--', '.', ...secret.map((f) => `:(exclude,top,literal)${f}`));
+    return { secret, text, hash: createHash('sha256').update(text.replace(/^index .*$/gm, '')).digest('hex').slice(0, 16) };
   } finally { fs.rmSync(index, { force: true }); }
 }
 function review(kind, extra) {
@@ -243,7 +282,7 @@ function review(kind, extra) {
   const plan = readInside(path.join(WORK, 'plan.md'));
   if (!plan.trim()) throw new Stop('.work/plan.md 가 비어 있습니다');
   const part = (name, body) => `\n\n===== ${name} =====\n${body}`;
-  let ask, body = '';
+  let ask, body = '', hash;
   if (kind === 'design') {
     ask = '계획의 틀린 가정, 데이터 손실, 실패하는 경우, 더 단순한 대안을 찾는다. 설계를 바꿀 만한 것만 적는다.';
     for (const f of extra) {
@@ -258,6 +297,7 @@ function review(kind, extra) {
     const d = branchDiff(c.base);
     if (!d.text.trim()) throw new Stop('검토할 변경이 없습니다');
     if (d.secret.length) console.log(`! 비밀값이 들 수 있어 검토에서 뺐습니다: ${d.secret.join(', ')}`);
+    hash = d.hash;
     body = part('변경', d.text) + (d.secret.length ? part('보내지 않은 파일', d.secret.join('\n')) : '');
   } else throw new Stop('review design 또는 review code 로 실행하세요');
 
@@ -271,23 +311,66 @@ ${ask}
   fs.writeFileSync(path.join(WORK, 'request.md'), request);
 
   const out = path.join(WORK, 'review.md');
-  const label = `Codex ${kind === 'design' ? '설계 반박' : '코드 검토'}`;
+  const label = kind === 'design' ? '2/6 설계 반박' : '4/6 코드 검토';
   const start = Date.now();
   // 종료 코드 0 이어도 빈 답을 준 적이 있어, 마지막 줄까지 있어야 검토한 것으로 본다. 한 번만 다시 한다
   for (let i = 0; i < 2; i++) {
-    note(`${label} 시작`);
+    note(`${label} - Codex 검토 중${i ? ' (다시)' : ''}`);
     const r = codexExec(c, request, out);
     const n = r.text.match(/지적\s*:\s*\**\s*(\d+)\s*건[\s*.]*$/)?.[1];
     if (r.ok && n !== undefined) {
-      record('review', { step: kind, model: r.model, findings: +n, seconds: Math.round((Date.now() - start) / 1000) });
-      note(`${label} 끝: 지적 ${n}건`);
+      record('review', { step: kind, model: r.model, effort: r.effort, findings: +n, hash, seconds: Math.round((Date.now() - start) / 1000) });
+      note(`${label} - 끝: 지적 ${n}건`);
       console.log(r.text);
       return;
     }
-    note(`${label} 실패`);
+    note(`${label} - 실패`);
     if (!r.ok) throw new Stop(`Codex 가 실패했습니다. 검토한 것으로 치지 않습니다.\n${r.err.slice(-800)}${/model/i.test(r.err) ? '\n모델 문제면 ~/.codex/config.toml 에 model = "쓸 수 있는 모델" 을 적으면 모든 프로젝트에 적용됩니다.' : ''}`, 3);
   }
   throw new Stop('Codex 의 답이 비었거나 형식이 달라 검토한 것으로 치지 않습니다', 3);
+}
+
+/* ---------- 검토 결과와 PR ---------- */
+function verdict(fixed, rejected, why) {
+  if (![fixed, rejected].every((a) => /^\d+$/.test(a ?? ''))) throw new Stop('verdict <고친 수> <받아들이지 않은 수> "<무엇을 왜>"');
+  const list = records(), at = last(list, (x) => x.kind === 'review');
+  if (at < 0) throw new Stop('이 브랜치에 검토 기록이 없습니다');
+  const n = list[at].findings;
+  if (+fixed + +rejected !== n) throw new Stop(`마지막 검토의 지적은 ${n}건입니다. 고친 수와 받아들이지 않은 수의 합이 같아야 합니다`);
+  if (n && !why.trim()) throw new Stop('지적마다 무엇을 어떻게 했는지, 받아들이지 않았으면 왜인지 적으세요');
+  record('verdict', { step: list[at].step, fixed: +fixed, rejected: +rejected, why: mask(why.trim())[0] });
+}
+/** 이 브랜치의 검토를 기록에서 그대로 옮긴다. 하지 않은 것은 하지 않았다고 적는다 */
+function reviewReport(base) {
+  const list = records(), out = [], why = [];
+  list.forEach((x, i) => {
+    if (x.kind !== 'review') return;
+    const v = list.slice(i + 1).find((y) => y.kind === 'verdict' || y.kind === 'review');
+    const done = v?.kind === 'verdict' ? ` → 고침 ${v.fixed}, 받아들이지 않음 ${v.rejected}. ${v.why.replace(/\s+/g, ' ')}` : '';
+    if (x.findings && !done) why.push(`${x.step === 'design' ? '설계' : '코드'} 검토의 지적 ${x.findings}건을 어떻게 했는지 남지 않음`);
+    out.push(`- ${x.step === 'design' ? '설계' : '코드'}: 지적 ${x.findings}건${done} (${[x.model, x.effort, `${x.seconds}초`].filter(Boolean).join(', ')})`);
+  });
+  if (!list.some((x) => x.kind === 'review' && x.step === 'design')) out.push('- 설계: 검토하지 않음');
+  const code = list.findLast((x) => x.kind === 'review' && x.step === 'code');
+  if (!code) { out.push('- 코드: **검토하지 않음**'); why.push('코드 검토를 하지 않음'); }
+  else if (code.hash !== branchDiff(base).hash) { out.push('- **마지막 코드 검토 뒤에 코드가 바뀜**'); why.push('마지막 검토 뒤 코드가 바뀜'); }
+  return { text: `## Codex 검토\n\n${out.join('\n')}\n`, why };
+}
+function pr(title) {
+  const c = config(), b = branch();
+  if (!title?.trim()) throw new Stop('pr "<제목>" 으로 실행하세요');
+  if (!b || b === c.base) throw new Stop(`${c.base} 이 아닌 작업 브랜치에서 실행하세요`);
+  const file = path.join(WORK, 'pr.md'), body = readInside(file).trim();
+  if (!body) throw new Stop('.work/pr.md 에 본문을 먼저 쓰세요');
+  const report = reviewReport(c.base);
+  const lost = report.why.find((w) => w.includes('남지 않음'));
+  if (lost) throw new Stop(`${lost}. verdict 로 남긴 뒤 다시 하세요`);
+  const [text, hidden] = mask(`${body}\n\n${report.text}`);
+  if (hidden) console.log(`! 비밀값처럼 보이는 ${hidden}곳을 가렸습니다`);
+  const full = path.join(WORK, 'pr-full.md');
+  fs.writeFileSync(full, text);
+  note('6/6 PR 만드는 중');
+  console.log(gh('pr', 'create', '--base', c.base, '--head', b, '--title', mask(title.trim())[0], '--body-file', full));
 }
 
 /* ---------- 합치기 ---------- */
@@ -329,6 +412,12 @@ function finish(pr, flags) {
   const why = blockers(c, changed(c));
   if (view.baseRefName !== c.base) why.push(`PR 의 대상이 ${c.base} 가 아님`);
   if (flags.includes('--no-merge')) why.push('남은 지적이 있음');
+  if (!why.length) {
+    // 이번에 올린 것이 확인 창을 거쳤는지. 앞서 CI 까지 끝난 것의 허락을 다시 쓰지 않는다
+    const list = records();
+    if (last(list, (x) => x.kind === 'allowed' && x.push) <= last(list, (x) => x.kind === 'ci')) why.push('push 확인 창을 거친 기록이 없음');
+    why.push(...reviewReport(c.base).why);
+  }
 
   note(`6/6 CI 기다리는 중 (PR #${pr})`);
   const start = Date.now();
@@ -343,7 +432,7 @@ function finish(pr, flags) {
       return [n, !b.length ? 'missing' : b.includes('fail') || b.includes('cancel') ? 'fail' : b.includes('pending') ? 'pending' : b.every((x) => x === 'pass') ? 'pass' : 'skipping'];
     });
     const bad = state.filter(([, s]) => s === 'fail');
-    if (bad.length) { record('ci', { pr: +pr, result: 'fail' }); note('CI 실패'); throw new Stop(`CI 실패: ${bad.map(([n]) => n).join(', ')}`, 4); }
+    if (bad.length) { record('ci', { pr: +pr, result: 'fail' }); note('6/6 CI 실패'); throw new Stop(`CI 실패: ${bad.map(([n]) => n).join(', ')}`, 4); }
     if (want.length && state.every(([, s]) => s === 'pass')) break;
     const skipped = state.filter(([, s]) => s === 'skipping');
     if (skipped.length && !state.some(([, s]) => s === 'pending' || s === 'missing')) throw new Stop(`건너뛴 검사가 있어 멈춥니다: ${skipped.map(([n]) => n).join(', ')}`);
@@ -352,7 +441,7 @@ function finish(pr, flags) {
   }
   record('ci', { pr: +pr, result: 'pass' });
   if (why.length) {
-    note(`CI 통과. PR 에서 멈춤 (${why.join(' / ')})`);
+    note(`6/6 CI 통과. PR 에서 멈춤 (${why.join(' / ')})`);
     console.log(`CI 통과. 합치지 않고 멈춥니다: ${why.join(' / ')}\n${view.url}`);
     return;
   }
@@ -361,7 +450,7 @@ function finish(pr, flags) {
   // 그 뒤에 바뀐 것은 GitHub 가 거절한다
   gh('pr', 'merge', pr, '--merge', '--match-head-commit', sha);
   record('merge', { pr: +pr });
-  note(`합침 (PR #${pr})`);
+  note(`6/6 합침 (PR #${pr})`);
   console.log(`합쳤습니다: ${view.url}`);
 }
 
@@ -377,12 +466,11 @@ try {
   else if (cmd === 'check') check(args.includes('--codex'));
   else if (cmd === 'note') note(args.join(' '));
   else if (cmd === 'review') review(args[0], args.slice(1));
-  else if (cmd === 'verdict') {
-    if (args.length !== 2 || !args.every((a) => /^\d+$/.test(a))) throw new Stop('verdict <고친 수> <받아들이지 않은 수>');
-    record('verdict', { fixed: +args[0], rejected: +args[1] });
-  } else if (cmd === 'gate') gate();
+  else if (cmd === 'verdict') verdict(args[0], args[1], args.slice(2).join(' '));
+  else if (cmd === 'pr') pr(args.join(' '));
+  else if (cmd === 'gate') gate();
   else if (cmd === 'finish') finish(args[0], args.slice(1));
-  else throw new Stop('쓰는 법: devcycle.mjs init | check [--codex] | note <글> | review design|code | verdict <n> <n> | gate | finish <PR>');
+  else throw new Stop('쓰는 법: devcycle.mjs init | check [--codex] | note <글> | review design|code | verdict <n> <n> <이유> | gate | pr <제목> | finish <PR>');
 } catch (e) {
   if (!(e instanceof Stop)) throw e;
   console.error(e.message);

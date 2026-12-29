@@ -24,6 +24,8 @@ function project(t, cfg = {}) {
     if (a[0] === 'features') { console.log(process.env.FEATURES ?? 'shell_tool  stable  true\\nunified_exec  stable  true\\napps  stable  true\\nview_image  stable  false'); process.exit(0); }
     const input = fs.readFileSync(0, 'utf8');
     fs.appendFileSync(process.env.SEEN, JSON.stringify({ a, input, cwd: process.cwd() }) + '\\n');
+    const opt = (k) => a[a.indexOf(k) + 1];
+    console.error('OpenAI Codex v0.180.0\\nworkdir: x\\nmodel: ' + (a.includes('--model') ? opt('--model') : 'gpt-기본') + '\\nreasoning effort: ' + opt('--effort') + '\\n--------');
     console.error('진행 중인 내용');
     if (process.env.REPLY === 'FAIL') { console.error('ERROR: model is not supported'); process.exit(1); }
     if (process.env.REPLY) fs.writeFileSync(a[a.indexOf('-o') + 1], process.env.REPLY);
@@ -43,13 +45,25 @@ function project(t, cfg = {}) {
   git('add', '-A'); git('commit', '-qm', 'init'); git('switch', '-qc', 'work');
   const gh = (s) => fs.writeFileSync(env.FAKE_GH, JSON.stringify({ calls: [], files: ['a.txt'], head: git('rev-parse', 'HEAD'), rounds: [{ build: 'pass', e2e: 'pass' }], ...s }));
   gh({});
+  const run = (args, extra = {}, input) => spawnSync(process.execPath, ['--import', FAKE, SCRIPT, ...args], { cwd: dir, encoding: 'utf8', input, env: { ...env, ...extra } });
+  const hook = (event, command, id = 'toolu_1') => run(['hook'], {}, JSON.stringify({ hook_event_name: event, tool_use_id: id, cwd: dir, tool_name: 'Bash', tool_input: { command } }));
   return {
-    dir, tmp, bin, git, put, gh,
+    dir, tmp, bin, run, hook,
+    /** 바꾸고, 검토받고, 커밋하고, 확인을 거쳐 올린다 */
+    ready: ({ review = true, push = 'git push -u origin work' } = {}) => {
+      put('a.txt', '고침\n'); put('새 파일.txt', '새로\n');
+      if (review) { assert.equal(run(['review', 'design', 'a.txt'], { REPLY: '지적: 0건' }).status, 0); assert.equal(run(['review', 'code'], { REPLY: '지적: 0건' }).status, 0); }
+      git('add', '-A'); git('commit', '-qm', 'x');
+      if (push) { hook('PreToolUse', push); hook('PostToolUse', push); }
+      gh({});
+    },
+    runs: () => fs.readFileSync(path.join(dir, '.work/runs.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)),
+    stages: () => fs.readFileSync(path.join(dir, '.work/progress.log'), 'utf8').split('\n').filter((l) => /^\[\d\d:\d\d\]/.test(l)).map((l) => l.slice(8)),
+    body: () => JSON.parse(fs.readFileSync(env.FAKE_GH, 'utf8')).body, git, put, gh,
     calls: () => JSON.parse(fs.readFileSync(env.FAKE_GH, 'utf8')).calls,
     merged: () => JSON.parse(fs.readFileSync(env.FAKE_GH, 'utf8')).calls.filter((c) => c.startsWith('pr merge')),
     seen: () => (fs.existsSync(env.SEEN) ? fs.readFileSync(env.SEEN, 'utf8').trim().split('\n').map((l) => JSON.parse(l)) : []),
     get: (f) => fs.readFileSync(path.join(dir, f), 'utf8'),
-    run: (args, extra = {}, input) => spawnSync(process.execPath, ['--import', FAKE, SCRIPT, ...args], { cwd: dir, encoding: 'utf8', input, env: { ...env, ...extra } }),
   };
 }
 
@@ -113,7 +127,7 @@ test('코드 검토: 새 파일까지 보내고, 비밀 파일은 빼고, 기록
   assert.equal(p.git('ls-files', '--', '.env'), '');
   assert.ok(a.join(' ').includes('--sandbox read-only') && a.includes('gpt-6-luna') && a.includes('approval_policy=never'));
   assert.match(p.get('.work/progress.log'), /진행 중인 내용[\s\S]*지적 1건/);
-  assert.equal(JSON.parse(p.get('.work/runs.jsonl')).findings, 1);
+  const [rec] = p.runs(); assert.deepEqual([rec.findings, rec.model, rec.effort], [1, 'gpt-6-luna', 'high']);
 });
 
 test('같은 순간에 같은 크기로 고친 파일도 빠뜨리지 않는다', (t) => {
@@ -154,11 +168,75 @@ test('설정 값으로 명령을 끼워 넣을 수 없다', (t) => {
 });
 
 test('모두 통과하면 확인한 커밋만 합친다. 늦게 나타나는 검사도 기다린다', (t) => {
-  const p = project(t);
+  const p = project(t); p.ready();
   p.gh({ rounds: [null, { build: 'pass' }, { build: 'pass', e2e: 'pending' }, { build: 'pass', e2e: 'pass' }] });
   const r = p.run(['finish', '7'], { DEVCYCLE_WAIT_SECONDS: '20' });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(p.merged(), [`pr merge 7 --merge --match-head-commit ${p.git('rev-parse', 'HEAD')}`]);
+});
+
+for (const [name, how, want] of [
+  ['push 확인을 거친 기록이 없음', (p) => p.ready({ push: '' }), /push 확인 창을 거친 기록/],
+  ['시험 삼아 한 push 만 있음', (p) => p.ready({ push: 'git push --dry-run' }), /push 확인 창을 거친 기록/],
+  ['묻기만 하고 허용되지 않음', (p) => { p.ready({ push: '' }); p.hook('PreToolUse', 'git push'); }, /push 확인 창을 거친 기록/],
+  ['묻지 않았는데 올라감', (p) => { p.ready({ push: '' }); p.hook('PostToolUse', 'git push'); }, /push 확인 창을 거친 기록/],
+  ['지난번 CI 전에 받은 허락뿐', (p) => { p.ready(); p.gh({ rounds: [{ build: 'fail', e2e: 'pass' }] }); assert.equal(p.run(['finish', '7']).status, 4); p.gh({}); }, /push 확인 창을 거친 기록/],
+  ['코드 검토를 하지 않음', (p) => p.ready({ review: false }), /코드 검토를 하지 않음/],
+  ['검토 뒤에 코드가 바뀜', (p) => { p.ready({ push: '' }); p.put('a.txt', '몰래\n'); p.git('commit', '-qam', 'y'); p.hook('PreToolUse', 'git push'); p.hook('PostToolUse', 'git push'); p.gh({}); }, /검토 뒤 코드가 바뀜/],
+  ['지적을 어떻게 했는지 남지 않음', (p) => { p.put('a.txt', '고침\n'); p.run(['review', 'code'], { REPLY: '문제\n지적: 2건' }); p.git('commit', '-qam', 'x'); p.hook('PreToolUse', 'git push'); p.hook('PostToolUse', 'git push'); p.gh({}); }, /지적 2건을 어떻게 했는지/],
+]) {
+  test(`근거가 없으면 합치지 않는다: ${name}`, (t) => {
+    const p = project(t); how(p);
+    const r = p.run(['finish', '7']);
+    assert.equal(r.status, 0, r.stderr); assert.deepEqual(p.merged(), []); assert.match(r.stdout, want);
+  });
+}
+
+test('push 를 기다린 시간과 허용 여부가 남는다', (t) => {
+  const p = project(t);
+  assert.match(p.hook('PreToolUse', 'git commit -m "add tag" && git push', 'toolu_9').stdout, /"ask"/);
+  const [ask] = p.runs(); assert.deepEqual([ask.kind, ask.push, ask.id], ['ask', true, 'toolu_9']);
+  fs.writeFileSync(path.join(p.dir, '.work/runs.jsonl'), JSON.stringify({ ...ask, at: new Date(Date.now() - 30 * 60_000).toISOString() }) + '\n');
+  assert.equal(p.hook('PostToolUse', 'git commit -m "add tag" && git push', 'toolu_9').stdout, '');
+  const done = p.runs()[1]; assert.equal(done.kind, 'allowed'); assert.ok(done.waited >= 1800 && done.waited < 1830);
+  assert.deepEqual(p.stages(), ['5/6 올리기 - push 확인을 기다리는 중', '5/6 올리기 - 올림 (확인까지 30분)']);
+  assert.match(p.run(['check']).stdout, /✓ push 확인 창 \(작동 1번\)/);
+});
+
+test('기록할 수 없어도 push 전에는 묻는다', (t) => {
+  const p = project(t); fs.mkdirSync(path.join(p.dir, '.work/runs.jsonl'));
+  const r = p.hook('PreToolUse', 'git push');
+  assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /"ask"/);
+});
+
+test('PR 본문에 검토 결과가 늘 들어간다. 어떤 모델이 얼마나 깊게 봤는지도', (t) => {
+  const p = project(t); p.put('a.txt', '고침\n'); p.put('.work/pr.md', '무엇을 고쳤다. token = "abcd1234efgh"');
+  p.run(['review', 'design', 'a.txt'], { REPLY: '문제\n지적: 2건' });
+  assert.match(p.run(['pr', '제목']).stderr, /지적 2건을 어떻게 했는지/);
+  assert.equal(p.run(['verdict', '1', '0', '하나만']).status, 1);
+  assert.equal(p.run(['verdict', '1', '1']).status, 1);
+  assert.equal(p.run(['verdict', '1', '1', '빈 값 처리를', '더함. 이름은 취향이라 둠']).status, 0);
+  p.run(['review', 'code'], { REPLY: '지적: 0건' });
+  p.git('commit', '-qam', 'x');
+  const r = p.run(['pr', '제목', '한글']); assert.equal(r.status, 0, r.stderr); assert.match(r.stdout, /pr\/7/);
+  assert.match(p.body(), /^무엇을 고쳤다[\s\S]*## Codex 검토\n\n- 설계: 지적 2건 → 고침 1, 받아들이지 않음 1\. 빈 값 처리를 더함\. 이름은 취향이라 둠 \(gpt-기본, high, \d+초\)\n- 코드: 지적 0건 \(gpt-기본, high, \d+초\)\n$/);
+  assert.ok(!p.body().includes('abcd1234efgh'));
+  assert.match(p.calls().find((c) => c.startsWith('pr create')), /--base main --head work --title 제목 한글/);
+});
+
+test('검토하지 않은 것은 PR 에 하지 않았다고 적는다', (t) => {
+  const p = project(t); p.put('.work/pr.md', '본문'); p.put('a.txt', '고침\n'); p.git('commit', '-qam', 'x');
+  assert.equal(p.run(['pr', '제목']).status, 0);
+  assert.match(p.body(), /설계: 검토하지 않음\n- 코드: \*\*검토하지 않음\*\*/);
+});
+
+test('진행 기록에 같은 단계가 두 번 나오지 않는다', (t) => {
+  const p = project(t); p.ready(); p.put('.work/pr.md', '본문'); p.run(['pr', '제목']);
+  p.gh({ rounds: [{ build: 'pending', e2e: 'pass' }] }); assert.equal(p.run(['finish', '7']).status, 5); assert.equal(p.run(['finish', '7']).status, 5);
+  p.gh({}); p.run(['finish', '7']);
+  assert.deepEqual(p.stages(), ['2/6 설계 반박 - Codex 검토 중', '2/6 설계 반박 - 끝: 지적 0건', '4/6 코드 검토 - Codex 검토 중', '4/6 코드 검토 - 끝: 지적 0건',
+    '5/6 올리기 - push 확인을 기다리는 중', p.stages()[5], '6/6 PR 만드는 중', '6/6 CI 기다리는 중 (PR #7)', '6/6 합침 (PR #7)']);
+  assert.match(p.stages()[5], /^5\/6 올리기 - 올림 \(확인까지 \d+초\)$/);
 });
 
 for (const [name, state, cfg, args, code] of [
@@ -189,10 +267,8 @@ test('커밋하지 않은 설정으로는 합치지 않는다', (t) => {
   assert.match(p.run(['gate']).stdout, /커밋되지 않음/);
 });
 
-test('verdict 는 숫자만 받고, 모르는 명령은 0 으로 끝나지 않는다', (t) => {
+test('모르는 명령은 0 으로 끝나지 않는다', (t) => {
   const p = project(t);
-  assert.equal(p.run(['verdict', '2', '1']).status, 0);
-  assert.equal(p.run(['verdict', '많이', '1']).status, 1);
   assert.equal(p.run(['뭐지']).status, 1);
   assert.equal(p.run(['note', '1/6 설계 - 한글']).status, 0);
   assert.match(p.get('.work/progress.log'), /^\[\d\d:\d\d\] 1\/6 설계 - 한글\n$/);
@@ -289,7 +365,7 @@ for (const [name, change, cfg] of [
 }
 
 test('보안: CI 를 기다리는 사이 PR 이 바뀌면 합치지 않는다', (t) => {
-  const p = project(t);
+  const p = project(t); p.ready();
   p.gh({ later: { baseRefName: 'release' } });
   assert.notEqual(p.run(['finish', '7']).status, 0); assert.deepEqual(p.merged(), []);
 });
