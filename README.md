@@ -9,7 +9,7 @@
 PowerShell 이나 터미널에서 한 줄:
 
 ```
-claude plugin install devcycle --marketplace P-U-R-Y/devcycle
+claude plugin install devcycle --marketplace fyrberne/devcycle
 ```
 
 켜 둔 Claude Code 가 있으면 `/reload-plugins` 를 입력합니다. 프로젝트에 설정 파일을 만들 필요 없이 바로 쓸 수 있습니다.
